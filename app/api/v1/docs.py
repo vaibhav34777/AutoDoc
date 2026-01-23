@@ -276,42 +276,37 @@ async def generate_project_docs(
             # Generate documentation using DocWriter
             writer = DocWriter()
             
-            # Generate common documentation sections
-            sections_to_generate = [
-                ("Overview", "Provide a comprehensive overview of the project"),
-                ("Installation", "Installation and setup instructions"),
-                ("Usage", "How to use the project"),
-                ("API Reference", "API endpoints and functions"),
-                ("Configuration", "Configuration options"),
-                ("Contributing", "Contribution guidelines"),
-            ]
+            # Analyze the repo structure to determine what sections to generate
+            print(f"[DOCS_GEN] Analyzing repository structure...")
+            repo_analysis = await writer.analyze_repository_structure(project_id, bg_db)
+            
+            # Generate dynamic sections based on actual repo content
+            sections_to_generate = await writer.generate_dynamic_sections(project_id, repo_analysis, bg_db)
+            
+            if not sections_to_generate:
+                print(f"[DOCS_GEN] No sections to generate based on repo analysis")
+                return
             
             generated_sections = {}
             
-            for section_name, section_prompt in sections_to_generate:
+            for section_config in sections_to_generate:
                 try:
-                    print(f"[DOCS_GEN] Generating section: {section_name}")
+                    print(f"[DOCS_GEN] Generating section: {section_config['name']}")
                     
-                    # Create context from indexed files
-                    file_context = "\n\n".join([
-                        f"File: {rf.file_path}\nContent: {rf.file_sha}"
-                        for rf in repo_files[:5]  # Use first 5 files as context
-                    ])
-                    
-                    # Generate content using writer service
+                    # Generate content using writer service with dynamic query
                     content = await writer.generate_section(
                         project_id,
-                        section_name,
-                        section_prompt,
+                        section_config["name"],
+                        section_config["query"],
                         bg_db
                     )
                     
                     if content:
-                        generated_sections[section_name] = content
-                        print(f"[DOCS_GEN] Generated section: {section_name}")
+                        generated_sections[section_config["name"]] = content
+                        print(f"[DOCS_GEN] Generated section: {section_config['name']}")
                     
                 except Exception as e:
-                    print(f"[DOCS_GEN] Error generating section {section_name}: {e}")
+                    print(f"[DOCS_GEN] Error generating section {section_config['name']}: {e}")
                     continue
             
             if generated_sections:

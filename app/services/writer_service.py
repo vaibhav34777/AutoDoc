@@ -1,19 +1,20 @@
 """RAG-based Documentation Writer Service using LangChain and pgvector"""
 
 from uuid import UUID
-from typing import Optional, List
+from typing import Optional, List, Dict
 import asyncio
+import json
 
 from langchain_google_genai import ChatGoogleGenerativeAI
 from langchain_core.prompts import ChatPromptTemplate
-from langchain_core.runnables import RunnablePassthrough
 from sqlalchemy.ext.asyncio import AsyncSession
-from sqlalchemy import select
+from sqlalchemy import select, text as sql_text
 
 from app.core.config import settings
 from app.core.database import AsyncSessionLocal
 from app.models.repo import RepoFile, DocSection
 from app.models.project import Project
+from sentence_transformers import SentenceTransformer
 
 
 class DocWriter:
@@ -26,44 +27,176 @@ class DocWriter:
         """Initialize the DocWriter with Google API credentials."""
         self.api_key = google_api_key or settings.GOOGLE_API_KEY
         self.llm = ChatGoogleGenerativeAI(
-            model="gemini-pro",
+            model="gemini-2.5-flash",
             google_api_key=self.api_key,
             temperature=0.7,
             max_output_tokens=2048
         )
     
-    async def get_retriever(self, project_id: UUID, db: AsyncSession):
+    async def analyze_repository_structure(
+        self,
+        project_id: UUID,
+        db: AsyncSession
+    ) -> Dict:
         """
-        Create a retriever from pgvector for the project's embeddings.
+        Analyze the actual repository structure to understand what it contains.
         
         Args:
             project_id: The project ID
             db: AsyncSession for database operations
             
         Returns:
-            A LangChain retriever object
+            Dictionary with analysis of repo structure and content types
         """
         try:
-            # Get database connection string from settings
-            connection_string = settings.DATABASE_URL
-            
-            # Create PGVector retriever with the project's embeddings
-            # We'll use SQL-based filtering to get only embeddings for this project
-            vectorstore = PGVector(
-                collection_name=f"project_{project_id}",
-                connection_string=connection_string,
-                embedding_function=None,  # We use existing embeddings
-                use_jsonb=False
+            # Get all indexed files
+            result = await db.execute(
+                select(RepoFile).where(RepoFile.project_id == project_id)
             )
+            repo_files = result.scalars().all()
             
-            # Return a retriever that fetches top 5 results
-            retriever = vectorstore.as_retriever(
-                search_kwargs={"k": 5, "filter": {"project_id": str(project_id)}}
-            )
-            return retriever
+            if not repo_files:
+                return {"has_files": False}
+            
+            # Analyze file types and structure
+            file_types = {}
+            directories = set()
+            file_list = []
+            
+            for file_obj in repo_files:
+                path = file_obj.file_path
+                file_list.append(path)
+                
+                # Extract file extension
+                if '.' in path:
+                    ext = path.split('.')[-1]
+                    file_types[ext] = file_types.get(ext, 0) + 1
+                
+                # Extract directory
+                if '/' in path or '\\' in path:
+                    sep = '/' if '/' in path else '\\'
+                    dir_path = sep.join(path.split(sep)[:-1])
+                    directories.add(dir_path)
+            
+            # Detect repo type and technologies
+            repo_analysis = {
+                "has_files": True,
+                "total_files": len(repo_files),
+                "file_types": file_types,
+                "main_directories": sorted(list(directories))[:10],
+                "technologies": self._detect_technologies(file_types),
+                "has_readme": any('readme' in f.lower() for f in file_list),
+                "has_tests": any('test' in f.lower() for f in file_list),
+                "has_config": any(f.lower().endswith(('.yml', '.yaml', '.json', '.toml', '.ini')) for f in file_list),
+            }
+            
+            print(f"[DOCS_GEN] Repository Analysis: {json.dumps(repo_analysis, default=str)}")
+            return repo_analysis
+            
         except Exception as e:
-            print(f"Error creating retriever: {e}")
-            return None
+            print(f"Error analyzing repository: {e}")
+            return {"has_files": False}
+    
+    def _detect_technologies(self, file_types: Dict) -> List[str]:
+        """Detect what technologies the project uses based on file types."""
+        techs = []
+        
+        if 'py' in file_types:
+            techs.append('Python')
+        if any(ext in file_types for ext in ['js', 'ts', 'jsx', 'tsx']):
+            techs.append('JavaScript/TypeScript')
+        if 'java' in file_types:
+            techs.append('Java')
+        if any(ext in file_types for ext in ['cpp', 'c', 'h']):
+            techs.append('C/C++')
+        if any(ext in file_types for ext in ['go']):
+            techs.append('Go')
+        if any(ext in file_types for ext in ['rb']):
+            techs.append('Ruby')
+        if any(ext in file_types for ext in ['php']):
+            techs.append('PHP')
+        
+        return techs
+    
+    async def generate_dynamic_sections(
+        self,
+        project_id: UUID,
+        repo_analysis: Dict,
+        db: AsyncSession
+    ) -> List[Dict]:
+        """
+        Generate section configurations based on actual repo structure.
+        Don't use fixed sections - generate what makes sense for THIS repo.
+        
+        Args:
+            project_id: The project ID
+            repo_analysis: Analysis of repository structure
+            db: AsyncSession for database operations
+            
+        Returns:
+            List of section configs to generate
+        """
+        if not repo_analysis.get("has_files"):
+            return []
+        
+        sections = []
+        
+        # Always include overview of the project
+        sections.append({
+            "name": "Project Overview",
+            "query": "project structure purpose main functionality what does this project do",
+            "description": "High-level overview of the project, its purpose, and main components"
+        })
+        
+        # If it has Python - include Python-specific docs
+        if 'Python' in repo_analysis.get("technologies", []):
+            sections.append({
+                "name": "Python Modules & Architecture",
+                "query": "Python modules classes functions architecture how is code organized",
+                "description": "Python-specific architecture and module organization"
+            })
+        
+        # If it has JavaScript/TypeScript - include JS-specific docs
+        if 'JavaScript/TypeScript' in repo_analysis.get("technologies", []):
+            sections.append({
+                "name": "Frontend/Node.js Structure",
+                "query": "JavaScript TypeScript React Vue components modules how to use",
+                "description": "JavaScript/TypeScript code organization and components"
+            })
+        
+        # If it has tests - document testing
+        if repo_analysis.get("has_tests"):
+            sections.append({
+                "name": "Testing & Quality",
+                "query": "tests testing test files how to run tests test coverage",
+                "description": "Testing strategy and how to run tests"
+            })
+        
+        # If it has config files - document setup
+        if repo_analysis.get("has_config"):
+            sections.append({
+                "name": "Setup & Configuration",
+                "query": "configuration setup install dependencies requirements how to setup environment",
+                "description": "How to set up and configure the project"
+            })
+        
+        # If it has README - note it exists
+        if repo_analysis.get("has_readme"):
+            sections.append({
+                "name": "Core Functionality Guide",
+                "query": "main features functionality usage examples how to use this project",
+                "description": "Guide to using the project's main features"
+            })
+        
+        # Always include contributing guide
+        sections.append({
+            "name": "Development & Contributing",
+            "query": "development workflow how to contribute code style conventions pull requests",
+            "description": "Guidelines for contributing to the project"
+        })
+        
+        print(f"[DOCS_GEN] Generated {len(sections)} dynamic sections based on repo analysis")
+        return sections
     
     async def retrieve_code_snippets(
         self, 
