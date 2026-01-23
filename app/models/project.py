@@ -23,4 +23,5 @@ class Project(Base):
 
     owner = relationship("User", back_populates="projects")
     files = relationship("RepoFile", back_populates="project")
+    sections = relationship("DocSection", back_populates="project")
     doc_versions = relationship("DocVersion", back_populates="project")
